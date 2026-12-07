@@ -1,6 +1,7 @@
 import { neon } from '@neondatabase/serverless';
 import {
   DEFAULT_AGENT_MAP,
+  deriveNameFromEmail,
   dhakaNowLabel,
   dhakaToday,
   formatMonthLabel,
@@ -535,6 +536,52 @@ export async function createAgent(input: {
   const rows = await sql`
     INSERT INTO agents (email, name, role, active, pin_hash, created_at)
     VALUES (${cleanEmail}, ${input.name.trim()}, ${input.role}, ${input.active ?? true}, ${input.pinHash ?? null}, ${now})
+    RETURNING *
+  `;
+  const { pinHash: _p, ...rest } = mapDbAgent(rows[0]);
+  return rest;
+}
+
+export async function upsertAdminAgent(email: string, providedName?: string): Promise<AgentRecord> {
+  await ensureSchema();
+  const cleanEmail = email.toLowerCase().trim();
+  const cleanName = String(providedName || '').trim();
+  const now = dhakaNowLabel();
+
+  if (isPreviewMode()) {
+    const store = getDemoStore();
+    const existing = store.agents.find((a) => a.email === cleanEmail);
+    if (existing) {
+      existing.role = 'Admin';
+      existing.active = true;
+      if (cleanName) existing.name = cleanName;
+      const { pinHash: _p, ...rest } = existing;
+      return rest;
+    }
+    const created: InternalAgent = {
+      id: store.nextAgentId++,
+      email: cleanEmail,
+      name: cleanName || deriveNameFromEmail(cleanEmail),
+      role: 'Admin',
+      active: true,
+      hasPin: false,
+      pinHash: null,
+      createdAt: now,
+    };
+    store.agents.push(created);
+    const { pinHash: _p, ...rest } = created;
+    return rest;
+  }
+
+  const sql = getSql();
+  const fallbackName = cleanName || deriveNameFromEmail(cleanEmail);
+  const rows = await sql`
+    INSERT INTO agents (email, name, role, active, pin_hash, created_at)
+    VALUES (${cleanEmail}, ${fallbackName}, 'Admin', TRUE, ${null}, ${now})
+    ON CONFLICT (email) DO UPDATE SET
+      role = 'Admin',
+      active = TRUE,
+      name = COALESCE(NULLIF(${cleanName}, ''), agents.name)
     RETURNING *
   `;
   const { pinHash: _p, ...rest } = mapDbAgent(rows[0]);

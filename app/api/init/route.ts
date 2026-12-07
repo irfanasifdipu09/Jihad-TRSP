@@ -1,21 +1,33 @@
 import { NextResponse } from 'next/server';
 import { extractBearerToken, verifySessionToken } from '@/lib/auth';
 import { BUILTIN_OPTIONS, computeStats, dhakaToday } from '@/lib/constants';
-import { isPreviewMode, listActivity, listAgents, listIssues } from '@/lib/db';
+import { findAgentByEmail, isPreviewMode, listActivity, listAgents, listIssues } from '@/lib/db';
 
 export async function GET(req: Request) {
   try {
     const token = extractBearerToken(req);
-    const user = verifySessionToken(token);
-    if (!user) {
+    const tokenUser = verifySessionToken(token);
+    if (!tokenUser) {
       return NextResponse.json({ ok: false, message: 'Unauthorized' }, { status: 401 });
     }
 
-    const [issues, allAgents, activity] = await Promise.all([
+    const [dbAgent, issues, allAgents, activity] = await Promise.all([
+      findAgentByEmail(tokenUser.email),
       listIssues(),
       listAgents(),
       listActivity(40),
     ]);
+
+    const user = dbAgent
+      ? {
+          id: dbAgent.id,
+          email: dbAgent.email,
+          name: dbAgent.name,
+          role: dbAgent.role,
+          isAdmin: dbAgent.role === 'Admin',
+          isMapped: tokenUser.isMapped,
+        }
+      : tokenUser;
 
     const today = dhakaToday();
     const stats = computeStats(issues, user.name, today);

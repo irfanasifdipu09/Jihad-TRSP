@@ -158,8 +158,8 @@ export default function LoginScreen({
               {mode === 'claim-admin'
                 ? 'Set Admin Passcode (min 4 chars) *'
                 : needsPasscode
-                  ? 'Passcode / PIN *'
-                  : 'PIN / Passcode (if required for Admin/PIN account)'}
+                  ? 'Admin Passcode / PIN *'
+                  : 'Admin Passcode / PIN (leave blank for Agent sign-in)'}
             </label>
             <div className="relative">
               <KeyRound className="w-4 h-4 text-[#5f6f66] absolute left-3 top-1/2 -translate-y-1/2" />
@@ -168,7 +168,11 @@ export default function LoginScreen({
                 required={mode === 'claim-admin' || needsPasscode}
                 value={passcode}
                 onChange={(e) => setPasscode(e.target.value)}
-                placeholder={mode === 'claim-admin' ? 'Choose a secure Admin passcode' : 'Optional for Agents'}
+                placeholder={
+                  mode === 'claim-admin'
+                    ? 'Choose a secure Admin passcode'
+                    : 'Enter Admin Passcode for Admin access'
+                }
                 className="w-full pl-9 pr-3 py-2.5 text-sm rounded-xl border border-[#172b22]/15 bg-white focus:outline-none focus:border-[#1d9e75] focus:ring-2 focus:ring-[#1d9e75]/20"
               />
             </div>

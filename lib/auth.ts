@@ -36,8 +36,9 @@ export function verifyPasscodeHash(secret: string, storedHash: string): boolean 
 
 export function verifyEnvAdminPasscode(secret: string): boolean {
   const envPass = process.env.ADMIN_PASSCODE?.trim();
-  if (!envPass) return false;
-  const a = crypto.createHash('sha256').update(secret).digest();
+  const submitted = String(secret || '').trim();
+  if (!envPass || !submitted) return false;
+  const a = crypto.createHash('sha256').update(submitted).digest();
   const b = crypto.createHash('sha256').update(envPass).digest();
   return crypto.timingSafeEqual(a, b);
 }
