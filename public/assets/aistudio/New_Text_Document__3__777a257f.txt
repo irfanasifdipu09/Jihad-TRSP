@@ -1,0 +1,876 @@
+/**
+ * TRSP Packaging & Book Issue Tracker — v2 (Email-based, Professional)
+ * =====================================================================
+ * Backend : Google Apps Script + Google Sheets
+ * Sheet   : "DI and book issue sheet 2026" (ID below)
+ * Tab     : "TRSP Packaging & Book Issue" — Header row 5, data from row 6
+ *
+ * Columns A–O are the ORIGINAL columns (untouched, order preserved):
+ *   A Date | B Order ID/Name | C Contact | D Issue Type | E Purchase
+ *   F Problem Book Name | G Comments | H Source | I Action | J Agent
+ *   K Validity | L Call Status | M Issue Status | N Remark | O Month (auto)
+ *
+ * New columns added by ensureSchema() in P–W (old rows stay blank there):
+ *   P Media Links | Q Last Updated At | R Last Updated By | S Last Updated By Email
+ *   T Created By | U Created By Email | V Solved By | W Solved At
+ *
+ * Rules implemented SERVER-SIDE (the UI also hides/disables, but the server
+ * is the real guard — nobody can bypass it from the browser):
+ *   1. Identity comes from the logged-in Google account
+ *      (Session.getActiveUser). The Agent name is auto-filled from the
+ *      email→name map — agents never type/select their own name.
+ *   2. ANYONE signed in with a Google account can VIEW all issues, CREATE
+ *      issues and EDIT all fields — EXCEPT "Issue Status" (column M).
+ *      A first-time user is AUTO-REGISTERED as an Agent: their name is
+ *      derived from their email (locked — never typed/selected), a row is
+ *      added to the "AgentMap" sheet (Admin can rename them there later),
+ *      and the name is added to the Agent dropdown validation of the main
+ *      sheet. An account an Admin has deactivated (Active = No) stays
+ *      blocked.
+ *   3. ONLY Admin can change Issue Status. If an agent's update contains a
+ *      different status, the whole update is rejected with a message.
+ *   4. One Order ID = one issue. Duplicate Order ID/Name is blocked on both
+ *      create and edit (case/space-insensitive), inside a script lock.
+ *   5. Every create/update stamps Last Updated At / By / By Email (Q–S).
+ *      New issues also stamp Created By / Created By Email (T–U).
+ *      When Admin marks an issue "Solved", Solved By / Solved At (V–W)
+ *      are stamped automatically and preserved on later edits.
+ *   6. Photo/Video attachments are uploaded to a Drive folder
+ *      ("TRSP Issue Media") and their links are stored in column P.
+ *   7. Email notifications (MailApp):
+ *      a. Call Status becomes "Not Pick" / "Switch Off" (customer is not
+ *         receiving the call)  → email goes to the AGENT who raised the
+ *         issue, so they know and can follow up.
+ *      b. An agent creates or updates any issue → email goes to ADMIN.
+ *      c. Admin changes Issue Status → email goes to the agent who
+ *         created the issue.
+ *      Notification e-mails never fail a save: mail errors are caught.
+ *
+ * SETUP (one time, see SETUP_নির্দেশনা.md for the full guide):
+ *   1. Put YOUR OWN email in ADMIN_EMAILS below (and/or add a row with
+ *      Role = Admin in the "AgentMap" sheet after running ensureSchema).
+ *   2. Run ensureSchema() once from the Apps Script editor.
+ *   3. Deploy > Web app — Execute as: "User accessing the web app" —
+ *      Who has access: "Anyone with a Google account".
+ *      WHY: with personal @gmail.com accounts, "Execute as: Me" makes
+ *      Google hide the visitor's email (getActiveUser returns blank),
+ *      so the app cannot identify agents. "User accessing" fixes this —
+ *      each agent authorises once, and the app reliably gets their email.
+ *      CONSEQUENCE: the script then runs AS each agent, so this Sheet
+ *      must be shared (Editor) with every agent's Gmail + the Admin's.
+ */
+
+/* ============================== CONFIG ============================== */
+
+var SPREADSHEET_ID = '19Bf01y1ZLtHUbt5DeqYwqJ-IYE8KmpdVktBRtXpI_DE';
+var SHEET_NAME = 'TRSP Packaging & Book Issue';
+var AGENTMAP_SHEET = 'AgentMap';
+var HEADER_ROW = 5;
+var DATA_START_ROW = 6;
+var NUM_COLS = 23; // A–W
+
+/* ★★★ CHANGE THIS: your own (Admin / Jihad) Gmail addresses ★★★ */
+var ADMIN_EMAILS = [
+  'YOUR_ADMIN_EMAIL@gmail.com' // <-- replace with your real email before deploying
+];
+
+/* Fallback email → name map. The LIVE map is the "AgentMap" sheet
+   (Email | Agent Name | Role | Active) — add new agents there anytime,
+   no code change or redeploy needed. These defaults are only used to
+   seed that sheet and as a fallback if the sheet is missing.
+   NOTE: "Jasim" keeps the spelling already used in the sheet's Agent
+   column so monthly counts stay consistent. */
+var DEFAULT_AGENT_MAP = [
+  { email: 'rsp.csejusim@gmail.com',    name: 'Jasim',  role: 'Agent', active: true },
+  { email: 'rsp.cse.zubaer@gmail.com',  name: 'Zubaer', role: 'Agent', active: true },
+  { email: 'rsp.csealamin637@gmail.com', name: 'alamin', role: 'Agent', active: true },
+  { email: 'rsp.cse.tanvir123@gmail.com', name: 'Tanvir', role: 'Agent', active: true },
+  { email: 'aaravraja38@gmail.com',       name: 'Raja',   role: 'Agent', active: true },
+  { email: 'jihadzaman47@gmail.com',      name: 'Ridoy',  role: 'Agent', active: true }
+];
+
+/* Call Status values that mean "customer is not receiving the call" —
+   these trigger the notification email to the agent. */
+var NOTIFY_CALL_STATUSES = ['Not Pick', 'Switch Off'];
+
+var TZ = 'Asia/Dhaka'; // all dates/times in this app are Bangladesh time — never the script's own timezone
+var MEDIA_FOLDER_NAME = 'TRSP Issue Media';
+var MAX_MEDIA_FILES = 5;
+var MAX_MEDIA_BYTES = 15 * 1024 * 1024; // 15 MB per file (Apps Script limit-safe)
+
+/* Column indexes (0-based) */
+var COL = {
+  date: 0, orderId: 1, contact: 2, issueType: 3, purchase: 4,
+  bookName: 5, comments: 6, source: 7, action: 8, agent: 9,
+  validity: 10, callStatus: 11, issueStatus: 12, remark: 13, month: 14,
+  media: 15, lastUpdatedAt: 16, lastUpdatedBy: 17, lastUpdatedByEmail: 18,
+  createdBy: 19, createdByEmail: 20, solvedBy: 21, solvedAt: 22
+};
+
+var EXTRA_HEADERS = ['Media Links', 'Last Updated At', 'Last Updated By',
+  'Last Updated By Email', 'Created By', 'Created By Email', 'Solved By', 'Solved At'];
+
+/* Dropdown values — from the live sheet data so reports stay consistent.
+   "Book Inormation" and "Answerd" keep the sheet's existing spelling on
+   purpose, so new entries match old records in Monthly Report counts. */
+var OPTIONS = {
+  issueType: ["Book Exchange", "Delivery Issue", "Payment Issue", "Binding Problem", "Wrong Product Placed", "Book Missing", "Gift Missing", "Printing Issue", "Page Missing", "Damaged books", "Wrong Product Shipped", "Library Book Exchange", "Double copy shipped", "Book Inormation", "Customer Problem", "Extra Book Shipped", "Used Book Shipped"],
+  purchase: ["Online", "Off-line"],
+  source: ["Social", "Incoming", "Feedback", "Daily Sheet", "Campaign", "Drop Call", "Order Confirm", "TawkTo", "Courier Marketing "],
+  action: ["বই পরিবর্তন করে দিতে হবে", "বই পাঠিয়ে দিতে হবে", "রিটার্ন করতে চাচ্ছেন ", "পিডিএফ দিতে হবে", "কথা বলে জেনে নিতে হবে", "রিফান্ড চেয়েছেন", "গিফট দিতে হবে", "বই সম্পর্কে জানাতে হবে", "বই রিটার্ন আনতে হবে"],
+  validity: ["Valid", "Invalid", "Confused"],
+  callStatus: ["Answerd", "Not Pick", "Switch Off", "No Response", "Busy"],
+  issueStatus: ["Pending", "Processing", "Follow Up", "Solved", "Unsolved"]
+};
+
+var MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December'];
+
+/* ============================ Web entry ============================ */
+
+function doGet() {
+  return HtmlService.createHtmlOutputFromFile('Index')
+    .setTitle('TRSP Issue Tracker')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+/* ============================ One-time setup ============================ */
+
+/**
+ * Run ONCE from the editor. Adds columns P–W headers (row 5) if missing
+ * and creates the "AgentMap" sheet seeded with the known agents.
+ * Safe to run again — it never overwrites existing data.
+ */
+function ensureSchema() {
+  var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  var sh = ss.getSheetByName(SHEET_NAME);
+  if (!sh) throw new Error('Sheet not found: ' + SHEET_NAME);
+
+  var headerRange = sh.getRange(HEADER_ROW, COL.media + 1, 1, EXTRA_HEADERS.length);
+  var current = headerRange.getValues()[0];
+  var toWrite = current.map(function (v, i) {
+    return String(v || '').trim() ? v : EXTRA_HEADERS[i];
+  });
+  headerRange.setValues([toWrite]);
+
+  var map = ss.getSheetByName(AGENTMAP_SHEET);
+  if (!map) {
+    map = ss.insertSheet(AGENTMAP_SHEET);
+    map.getRange(1, 1, 1, 4).setValues([['Email', 'Agent Name', 'Role', 'Active']]);
+    var rows = DEFAULT_AGENT_MAP.map(function (a) {
+      return [a.email, a.name, a.role, a.active ? 'Yes' : 'No'];
+    });
+    ADMIN_EMAILS.forEach(function (e) {
+      if (e.indexOf('YOUR_ADMIN_EMAIL') === -1) rows.push([e, 'Jihad', 'Admin', 'Yes']);
+    });
+    if (rows.length) map.getRange(2, 1, rows.length, 4).setValues(rows);
+    map.setFrozenRows(1);
+  }
+  _logSheet(true); // ActivityLog sheet (daily attempt হিসাব) — backfills once from existing data
+  return 'Schema OK: columns P–W ready, AgentMap ready (' + map.getLastRow() + ' rows), ActivityLog ready.';
+}
+
+/* ============================ Identity ============================ */
+
+function _agentMap() {
+  var out = {}; // email(lower) -> {name, role, active}
+  DEFAULT_AGENT_MAP.forEach(function (a) { out[a.email.toLowerCase()] = a; });
+  ADMIN_EMAILS.forEach(function (e) {
+    var k = String(e || '').toLowerCase().trim();
+    if (k && k.indexOf('YOUR_ADMIN_EMAIL') === -1) {
+      out[k] = { email: k, name: (out[k] && out[k].name) || 'Jihad', role: 'Admin', active: true };
+    }
+  });
+  try {
+    var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    var map = ss.getSheetByName(AGENTMAP_SHEET);
+    if (map && map.getLastRow() > 1) {
+      var vals = map.getRange(2, 1, map.getLastRow() - 1, 4).getValues();
+      vals.forEach(function (r) {
+        var email = String(r[0] || '').toLowerCase().trim();
+        if (!email) return;
+        out[email] = {
+          email: email,
+          name: String(r[1] || '').trim() || email,
+          role: /^admin$/i.test(String(r[2] || '')) ? 'Admin' : 'Agent',
+          active: !/^(no|false|0)$/i.test(String(r[3] || 'Yes').trim())
+        };
+      });
+    }
+  } catch (e) { /* fall back to defaults */ }
+  return out;
+}
+
+function _currentUser() {
+  var email = '';
+  try { email = String(Session.getActiveUser().getEmail() || '').toLowerCase().trim(); } catch (e) {}
+  var map = _agentMap();
+  var rec = email ? map[email] : null;
+  return {
+    email: email,
+    name: rec ? rec.name : (email ? _deriveName(email) : ''),
+    role: rec ? rec.role : '',
+    isAdmin: !!(rec && rec.role === 'Admin'),
+    isMapped: !!(rec && rec.active),
+    known: !!rec
+  };
+}
+
+function _requireUser() {
+  var u = _currentUser();
+  if (!u.email) {
+    throw new Error('আপনার Google অ্যাকাউন্ট শনাক্ত করা যাচ্ছে না। যেকোনো Gmail দিয়ে সাইন-ইন করে অ্যাপটা খুলুন।');
+  }
+  if (u.known && !u.isMapped) {
+    // AgentMap-এ আছে কিন্তু Admin Active = No করে রেখেছেন — auto খুলবে না।
+    throw new Error('এই অ্যাকাউন্ট (' + u.email + ') Admin বন্ধ রেখেছেন। চালু করতে Admin-কে বলুন।');
+  }
+  if (!u.known) u = _autoRegister(u); // নতুন মানুষ: auto Agent হিসেবে যোগ
+  return u;
+}
+
+/* Display name for a brand-new user, derived from their email and LOCKED
+ * (they never type/select it). Admin can rename them later in AgentMap. */
+function _deriveName(email) {
+  var local = String(email || '').split('@')[0] || '';
+  var parts = local.split(/[._\-]+/).map(function (t) {
+    return t.replace(/\d+$/g, '');
+  }).filter(function (t) { return t && !/^\d+$/.test(t); });
+  var name = parts.map(function (t) { return t.charAt(0).toUpperCase() + t.slice(1); }).join(' ').trim();
+  return name || local || String(email || '');
+}
+
+/* First save/open by a new Google account: add them to the AgentMap sheet
+ * as an active Agent with the derived name, and add that name to the main
+ * sheet's Agent (column J) dropdown validation so the strict sheet
+ * validation never blocks their saves. Failures here never block the save
+ * itself — the derived name is used either way. */
+function _autoRegister(u) {
+  var name = u.name || _deriveName(u.email);
+  var out = { email: u.email, name: name, role: 'Agent', isAdmin: false, isMapped: true, known: true };
+  try {
+    var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+    var map = ss.getSheetByName(AGENTMAP_SHEET);
+    if (map) {
+      map.getRange(map.getLastRow() + 1, 1, 1, 4).setValues([[u.email, name, 'Agent', 'Yes']]);
+    }
+    _ensureAgentInValidation(ss, name);
+  } catch (e) { /* auto-register best effort */ }
+  return out;
+}
+
+function _ensureAgentInValidation(ss, name) {
+  try {
+    var sheet = ss.getSheetByName(SHEET_NAME);
+    if (!sheet) return;
+    var col = COL.agent + 1; // sheet column (J = 10)
+    var probeRows = [HEADER_ROW + 1, HEADER_ROW + 2, HEADER_ROW + 3];
+    for (var i = 0; i < probeRows.length; i++) {
+      var rule = sheet.getRange(probeRows[i], col).getDataValidation();
+      if (rule && rule.getCriteriaType() === SpreadsheetApp.DataValidationCriteria.VALUE_IN_LIST) {
+        var vals = (rule.getCriteriaValues()[0] || []).map(function (v) { return String(v); });
+        var has = vals.some(function (v) { return v.toLowerCase().trim() === name.toLowerCase().trim(); });
+        if (has) return;
+        vals.push(name);
+        var nb = rule.copy();
+        nb.setCriteria(SpreadsheetApp.DataValidationCriteria.VALUE_IN_LIST, [vals]);
+        nb.setAllowInvalid(false);
+        var last = Math.min(sheet.getMaxRows(), Math.max(sheet.getLastRow() + 100, HEADER_ROW + 200));
+        sheet.getRange(HEADER_ROW + 1, col, last - HEADER_ROW, 1).setDataValidation(nb.build());
+        return;
+      }
+    }
+  } catch (e) { /* validation extension best effort */ }
+}
+
+function _emailForAgentName(name) {
+  var map = _agentMap();
+  var target = String(name || '').toLowerCase().trim();
+  for (var k in map) if (map[k].name.toLowerCase() === target && map[k].active) return k;
+  return '';
+}
+
+function _adminEmails() {
+  var map = _agentMap();
+  var out = [];
+  for (var k in map) if (map[k].role === 'Admin' && map[k].active) out.push(k);
+  return out;
+}
+
+/* ============================ Sheet helpers ============================ */
+
+function _sheet() {
+  var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  var sh = ss.getSheetByName(SHEET_NAME);
+  if (!sh) throw new Error('Sheet not found: ' + SHEET_NAME);
+  return sh;
+}
+
+function _norm(v) { return String(v == null ? '' : v).replace(/\s+/g, ' ').trim().toUpperCase(); }
+
+function _monthLabel(dateStr) {
+  var d = new Date(dateStr);
+  if (isNaN(d.getTime())) return '';
+  return MONTH_NAMES[d.getMonth()] + ' - ' + d.getFullYear();
+}
+
+function _fmtDate(v) {
+  if (Object.prototype.toString.call(v) === '[object Date]' && !isNaN(v.getTime())) {
+    return Utilities.formatDate(v, TZ, 'yyyy-MM-dd');
+  }
+  return String(v == null ? '' : v).trim();
+}
+
+function _fmtDateTime(v) {
+  if (Object.prototype.toString.call(v) === '[object Date]' && !isNaN(v.getTime())) {
+    return Utilities.formatDate(v, TZ, 'yyyy-MM-dd HH:mm');
+  }
+  return String(v == null ? '' : v).trim();
+}
+
+function _nowLabel() {
+  return Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm');
+}
+
+function _readAll() {
+  var sh = _sheet();
+  var last = sh.getLastRow();
+  if (last < DATA_START_ROW) return { sheet: sh, rows: [] };
+  var values = sh.getRange(DATA_START_ROW, 1, last - DATA_START_ROW + 1, NUM_COLS).getValues();
+  var rows = [];
+  for (var i = 0; i < values.length; i++) {
+    var r = values[i].slice();
+    while (r.length < NUM_COLS) r.push('');
+    if (!r.some(function (c) { return String(c).trim() !== ''; })) continue;
+    rows.push({ rowNumber: DATA_START_ROW + i, values: r });
+  }
+  return { sheet: sh, rows: rows };
+}
+
+function _rowToIssue(item) {
+  var r = item.values;
+  return {
+    rowNumber: item.rowNumber,
+    date: _fmtDate(r[COL.date]),
+    orderId: String(r[COL.orderId] || '').trim(),
+    contact: String(r[COL.contact] || '').trim(),
+    issueType: String(r[COL.issueType] || '').trim(),
+    purchase: String(r[COL.purchase] || '').trim(),
+    bookName: String(r[COL.bookName] || '').trim(),
+    comments: String(r[COL.comments] || '').trim(),
+    source: String(r[COL.source] || '').trim(),
+    action: String(r[COL.action] || '').trim(),
+    agent: String(r[COL.agent] || '').trim(),
+    validity: String(r[COL.validity] || '').trim(),
+    callStatus: String(r[COL.callStatus] || '').trim(),
+    issueStatus: String(r[COL.issueStatus] || '').trim(),
+    remark: String(r[COL.remark] || '').trim(),
+    month: String(r[COL.month] || '').trim(),
+    media: String(r[COL.media] || '').trim(),
+    lastUpdatedAt: _fmtDateTime(r[COL.lastUpdatedAt]),
+    lastUpdatedBy: String(r[COL.lastUpdatedBy] || '').trim(),
+    lastUpdatedByEmail: String(r[COL.lastUpdatedByEmail] || '').trim(),
+    createdBy: String(r[COL.createdBy] || '').trim(),
+    createdByEmail: String(r[COL.createdByEmail] || '').trim(),
+    solvedBy: String(r[COL.solvedBy] || '').trim(),
+    solvedAt: _fmtDateTime(r[COL.solvedAt])
+  };
+}
+
+function _findDuplicate(rows, orderId, excludeRowNumber) {
+  var target = _norm(orderId);
+  if (!target) return null;
+  for (var i = 0; i < rows.length; i++) {
+    if (excludeRowNumber && rows[i].rowNumber === excludeRowNumber) continue;
+    if (_norm(rows[i].values[COL.orderId]) === target) return rows[i];
+  }
+  return null;
+}
+
+/** First completely empty row at/after DATA_START_ROW — new entries must
+   land right after the main data block, never at the bottom of the grid
+   (this sheet's grid has 12056 rows; appendRow-style writes landed at
+   row 12055+ and looked "missing"). */
+function _firstEmptyRow(data) {
+  var used = {};
+  data.rows.forEach(function (r) { used[r.rowNumber] = true; });
+  var n = DATA_START_ROW;
+  while (used[n]) n++;
+  return n;
+}
+
+function _validate(p) {
+  var required = [
+    ['date', 'Date'], ['orderId', 'Order ID/Name'], ['contact', 'Contact'],
+    ['issueType', 'Issue Type'], ['purchase', 'Purchase'], ['bookName', 'Problem Book Name'],
+    ['source', 'Source'], ['action', 'Action'], ['validity', 'Validity']
+  ];
+  for (var i = 0; i < required.length; i++) {
+    if (!String(p[required[i][0]] || '').trim()) return required[i][1] + ' is required.';
+  }
+  if (isNaN(new Date(p.date).getTime())) return 'Date is invalid.';
+  return '';
+}
+
+/* ============================ Media (Drive) ============================ */
+
+function _mediaFolder() {
+  var it = DriveApp.getFoldersByName(MEDIA_FOLDER_NAME);
+  if (it.hasNext()) return it.next();
+  return DriveApp.createFolder(MEDIA_FOLDER_NAME);
+}
+
+function _uploadMedia(mediaList, orderId) {
+  if (!mediaList || !mediaList.length) return [];
+  if (mediaList.length > MAX_MEDIA_FILES) {
+    throw new Error('সর্বোচ্চ ' + MAX_MEDIA_FILES + 'টা ফাইল যোগ করা যাবে।');
+  }
+  var folder = _mediaFolder();
+  var urls = [];
+  mediaList.forEach(function (m, idx) {
+    var bytes = Utilities.base64Decode(String(m.dataBase64 || ''));
+    if (!bytes.length) return;
+    if (bytes.length > MAX_MEDIA_BYTES) {
+      throw new Error('"' + (m.name || 'file') + '" 15 MB-এর বেশি — ছোট করে আবার চেষ্টা করুন।');
+    }
+    var safeName = String(m.name || ('file-' + (idx + 1))).replace(/[\\\/:*?"<>|]/g, '_');
+    var blob = Utilities.newBlob(bytes, String(m.mimeType || 'application/octet-stream'),
+      _norm(orderId).slice(0, 40) + '_' + safeName);
+    var file = folder.createFile(blob);
+    // Agents need to open these from the app; link-sharing (view only) is
+    // the practical option in Apps Script. Files stay inside this folder.
+    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    urls.push(file.getUrl());
+  });
+  return urls;
+}
+
+/* Media upload must never kill the whole save: if this user has not yet
+ * granted the Drive permission (or a file is too big), the issue is saved
+ * WITHOUT the files and the user gets a clear warning instead. */
+function _uploadMediaSafe(mediaList, orderId, warnings) {
+  if (!mediaList || !mediaList.length) return [];
+  try { return _uploadMedia(mediaList, orderId); }
+  catch (e) {
+    warnings.push('ছবি/ভিডিও আপলোড হয়নি (' + e.message + ')। Issue-টা ছবি ছাড়াই save হয়েছে। ছবি যোগ করতে: আবার Save চেষ্টা করুন, "Authorization required" এলে "Review permissions" চেপে সব permission Allow করুন, তারপর Edit করে ছবিটা আবার যোগ করুন।');
+    return [];
+  }
+}
+
+/* Lets any signed-in user re-trigger Google's authorization dialog and
+ * grant any missing permission (Drive / Mail) at any time — used by the
+ * "🔐 Permission ঠিক করুন" sidebar button. Touching each service is what
+ * makes Google ask for the scopes that are still missing. */
+function apiAuthorize() {
+  var user = _requireUser();
+  SpreadsheetApp.getActiveSpreadsheet().getId();
+  DriveApp.getFoldersByName(MEDIA_FOLDER_NAME); // touch only — folder is created on first upload
+  MailApp.getRemainingDailyQuota();
+  return { ok: true, message: user.name + ', সব permission ঠিক আছে ✅ এখন ছবি/ভিডিওসহ Issue তুলতে পারবেন।' };
+}
+
+/* ============================ Activity Log (daily attempts) ============================
+ * Every create / update / solve is ONE "attempt" — appended here so the
+ * Dashboard can show, per user per day: কয়টা attempt, কয়টা আলাদা issue-তে
+ * কাজ হয়েছে, কয়টা solve হয়েছে। The main sheet only keeps the LAST update,
+ * so without this log the attempt history would be lost. */
+
+var LOG_SHEET = 'ActivityLog';
+var LOG_HEADERS = ['Timestamp', 'Date', 'User', 'Email', 'Order ID', 'Row', 'Action', 'Details'];
+
+function _logSheet(create) {
+  var ss = SpreadsheetApp.openById(SPREADSHEET_ID);
+  var sh = ss.getSheetByName(LOG_SHEET);
+  if (!sh && create) {
+    sh = ss.insertSheet(LOG_SHEET);
+    sh.getRange(1, 1, 1, LOG_HEADERS.length).setValues([LOG_HEADERS]);
+    sh.setFrozenRows(1);
+    _backfillLog(sh);
+  }
+  return sh;
+}
+
+/* One-time approximate history from what the main sheet still knows:
+ * each issue's creation, its LAST update, and its solve — so past days
+ * are not blank. From deployment on, every save is logged exactly. */
+function _backfillLog(sh) {
+  try {
+    if (sh.getLastRow() > 1) return;
+    var data = _readAll();
+    var rows = [];
+    data.rows.forEach(function (r) {
+      var iss = _rowToIssue(r);
+      var creator = iss.createdBy || iss.agent || '';
+      if (iss.date && creator) {
+        rows.push([iss.date + ' 09:00', iss.date, creator, iss.createdByEmail || '', iss.orderId, r.rowNumber, 'Created', 'Backfill']);
+      }
+      if (iss.lastUpdatedAt && iss.lastUpdatedBy) {
+        var d = String(iss.lastUpdatedAt).slice(0, 10);
+        if (d !== iss.date || iss.lastUpdatedBy !== creator) {
+          rows.push([iss.lastUpdatedAt, d, iss.lastUpdatedBy, iss.lastUpdatedByEmail || '', iss.orderId, r.rowNumber, 'Updated', 'Backfill']);
+        }
+      }
+      if (iss.solvedAt && iss.solvedBy) {
+        rows.push([iss.solvedAt, String(iss.solvedAt).slice(0, 10), iss.solvedBy, '', iss.orderId, r.rowNumber, 'Solved', 'Backfill']);
+      }
+    });
+    rows.sort(function (a, b) { return String(a[0]) < String(b[0]) ? -1 : 1; });
+    if (rows.length) sh.getRange(2, 1, rows.length, LOG_HEADERS.length).setValues(rows);
+  } catch (e) { /* backfill is best-effort */ }
+}
+
+function _logActivity(user, iss, action, details) {
+  try {
+    var sh = _logSheet(true);
+    if (!sh) return;
+    var now = _nowLabel();
+    sh.appendRow([now, now.slice(0, 10), user.name, user.email,
+      iss.orderId, iss.rowNumber || '', action, String(details || '').slice(0, 300)]);
+  } catch (e) { /* logging must never break a save */ }
+}
+
+function apiGetActivity(payload) {
+  _requireUser();
+  var days = Math.min(62, Math.max(7, Number(payload && payload.days) || 40));
+  var out = { ok: true, events: [], users: [] };
+  var sh = _logSheet(true);
+  if (!sh || sh.getLastRow() < 2) return out;
+  var cutoff = Utilities.formatDate(new Date(Date.now() - (days - 1) * 86400000), TZ, 'yyyy-MM-dd');
+  var vals = sh.getRange(2, 1, sh.getLastRow() - 1, LOG_HEADERS.length).getValues();
+  var seen = {};
+  vals.forEach(function (r) {
+    var d = (r[1] instanceof Date) ? Utilities.formatDate(r[1], TZ, 'yyyy-MM-dd') : String(r[1] || '').slice(0, 10);
+    if (!d || d < cutoff) return;
+    var ev = {
+      date: d,
+      ts: (r[0] instanceof Date) ? Utilities.formatDate(r[0], TZ, 'yyyy-MM-dd HH:mm') : String(r[0] || ''),
+      user: String(r[2] || ''), email: String(r[3] || ''),
+      orderId: String(r[4] || ''), action: String(r[6] || '')
+    };
+    out.events.push(ev);
+    if (ev.user) seen[ev.user] = true;
+  });
+  out.users = Object.keys(seen).sort();
+  return out;
+}
+
+/* ============================ Email notifications ============================ */
+
+function _mail(to, subject, body) {
+  if (!to) return;
+  try { MailApp.sendEmail(to, subject, body); } catch (e) { /* never fail a save */ }
+}
+
+function _issueSummary(iss) {
+  return [
+    'Order ID/Name : ' + iss.orderId,
+    'Book          : ' + iss.bookName,
+    'Issue Type    : ' + iss.issueType,
+    'Contact       : ' + iss.contact,
+    'Call Status   : ' + (iss.callStatus || '-'),
+    'Issue Status  : ' + (iss.issueStatus || '-'),
+    'Agent         : ' + (iss.agent || '-'),
+    'Last Updated  : ' + (iss.lastUpdatedAt || '-') + ' by ' + (iss.lastUpdatedBy || '-')
+  ].join('\n');
+}
+
+/** Customer not receiving call → inform the agent who raised the issue. */
+function _notifyAgentCallNotPicked(iss) {
+  var to = iss.createdByEmail || _emailForAgentName(iss.agent);
+  if (!to) return;
+  _mail(to,
+    '📞 Customer কল ধরছে না — Order: ' + iss.orderId,
+    'আসসালামু আলাইকুম ' + (iss.agent || '') + ',\n\n' +
+    'আপনার তোলা এই Issue-এর কাস্টমার কল রিসিভ করছেন না (Call Status: ' + iss.callStatus + ')। ' +
+    'অনুগ্রহ করে আবার চেষ্টা করুন / বিকল্প সময়ে কল করুন এবং অ্যাপে আপডেট দিন।\n\n' +
+    _issueSummary(iss) + '\n\n— TRSP Issue Tracker (auto message)');
+}
+
+/** Agent creates/updates → inform Admin. */
+function _notifyAdmin(subject, iss, extra) {
+  _adminEmails().forEach(function (to) {
+    _mail(to, subject, (extra || '') + '\n\n' + _issueSummary(iss) + '\n\n— TRSP Issue Tracker (auto message)');
+  });
+}
+
+/** Admin changes status → inform the agent who created the issue. */
+function _notifyAgentStatusChange(iss, oldStatus, newStatus, adminName) {
+  var to = iss.createdByEmail || _emailForAgentName(iss.agent);
+  if (!to) return;
+  _mail(to,
+    '🔄 Issue Status পরিবর্তন: ' + iss.orderId + ' → ' + newStatus,
+    'Admin (' + adminName + ') এই Issue-এর Status পরিবর্তন করেছেন: ' +
+    (oldStatus || '-') + ' → ' + newStatus + '\n\n' + _issueSummary(iss) +
+    '\n\n— TRSP Issue Tracker (auto message)');
+}
+
+/* ============================ API: read ============================ */
+
+/**
+ * Dropdown options are read LIVE from the sheet's own data-validation
+ * lists (row 6 rules), so the app always shows exactly what the sheet
+ * allows — and adding a new Source/Action/Issue Type in the sheet's
+ * validation updates the app automatically, NO redeploy needed.
+ * Falls back to the built-in OPTIONS constant if a rule can't be read.
+ */
+function _liveOptions(sh) {
+  var out = {};
+  var keys = { issueType: COL.issueType, purchase: COL.purchase, source: COL.source,
+    action: COL.action, validity: COL.validity, callStatus: COL.callStatus, issueStatus: COL.issueStatus };
+  var dvs = null;
+  try { dvs = sh.getRange(DATA_START_ROW, 1, 1, NUM_COLS).getDataValidations()[0]; } catch (e) {}
+  Object.keys(keys).forEach(function (k) {
+    var vals = null;
+    try {
+      var rule = dvs && dvs[keys[k]];
+      if (rule && rule.getCriteriaType() === SpreadsheetApp.DataValidationCriteria.VALUE_IN_LIST) {
+        var crit = rule.getCriteriaValues();
+        if (crit && crit[0] && crit[0].length) vals = crit[0].map(String);
+      }
+    } catch (e) {}
+    out[k] = vals || OPTIONS[k];
+  });
+  // Friendlier default order in the form (same values, just reordered)
+  function first(list, v) {
+    var i = list.indexOf(v);
+    if (i > 0) { list.splice(i, 1); list.unshift(v); }
+    return list;
+  }
+  out.callStatus = first(out.callStatus.slice(), 'Answerd');
+  out.issueStatus = first(out.issueStatus.slice(), 'Pending');
+  return out;
+}
+
+function apiGetInit() {
+  var user = _currentUser();
+  var data = _readAll();
+  var issues = data.rows.map(_rowToIssue).reverse();
+  var today = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd');
+  var stats = { total: issues.length, today: 0, solved: 0, pending: 0, processing: 0, unsolved: 0, followUp: 0, notPick: 0, mine: 0 };
+  issues.forEach(function (iss) {
+    if (iss.date === today) stats.today++;
+    var s = iss.issueStatus.toLowerCase();
+    if (s === 'solved') stats.solved++;
+    else if (s === 'pending') stats.pending++;
+    else if (s === 'processing') stats.processing++;
+    else if (s === 'unsolved') stats.unsolved++;
+    else if (s === 'follow up') stats.followUp++;
+    if (NOTIFY_CALL_STATUSES.indexOf(iss.callStatus) !== -1 && s !== 'solved') stats.notPick++;
+    if (user.name && iss.agent === user.name) stats.mine++;
+  });
+  stats.solveRate = stats.total ? Math.round(stats.solved * 1000 / stats.total) / 10 : 0;
+  stats.open = stats.total - stats.solved;
+  var agents = [];
+  var map = _agentMap();
+  for (var k in map) if (map[k].active) agents.push(map[k].name);
+  return { user: user, options: _liveOptions(data.sheet), stats: stats, issues: issues, agents: agents.sort(), today: today };
+}
+
+/* ============================ API: create ============================ */
+
+function apiSubmitIssue(p, mediaList) {
+  var user = _requireUser();
+  var err = _validate(p);
+  if (err) return { ok: false, message: err };
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var data = _readAll();
+    var dup = _findDuplicate(data.rows, p.orderId, null);
+    if (dup) {
+      return { ok: false, duplicate: true,
+        message: 'এই Order ID/Name দিয়ে আগেই একটি Issue তোলা আছে (Row ' + dup.rowNumber + ')। একই Order ID দিয়ে দ্বিতীয় Issue তোলা যাবে না।' };
+    }
+    var mediaWarnings = [];
+    var mediaUrls = _uploadMediaSafe(mediaList, p.orderId, mediaWarnings);
+    var now = _nowLabel();
+    // Agent name + status are set by the SERVER, never trusted from client.
+    var status = 'Pending';
+    var row = [];
+    row[COL.date] = String(p.date).trim();
+    row[COL.orderId] = String(p.orderId).trim();
+    row[COL.contact] = String(p.contact).trim();
+    row[COL.issueType] = String(p.issueType).trim();
+    row[COL.purchase] = String(p.purchase).trim();
+    row[COL.bookName] = String(p.bookName).trim();
+    row[COL.comments] = String(p.comments || '').trim();
+    row[COL.source] = String(p.source).trim();
+    row[COL.action] = String(p.action).trim();
+    row[COL.agent] = user.name;                    // ← auto from email
+    row[COL.validity] = String(p.validity).trim();
+    row[COL.callStatus] = String(p.callStatus || '').trim();
+    row[COL.issueStatus] = status;                // ← new issues start Pending
+    row[COL.remark] = String(p.remark || '').trim();
+    row[COL.month] = _monthLabel(p.date);
+    row[COL.media] = mediaUrls.join('\n');
+    row[COL.lastUpdatedAt] = now;
+    row[COL.lastUpdatedBy] = user.name;
+    row[COL.lastUpdatedByEmail] = user.email;
+    row[COL.createdBy] = user.name;
+    row[COL.createdByEmail] = user.email;
+    row[COL.solvedBy] = '';
+    row[COL.solvedAt] = '';
+    for (var i = 0; i < NUM_COLS; i++) if (row[i] === undefined) row[i] = '';
+
+    var newRow = _firstEmptyRow(data);
+    data.sheet.getRange(newRow, 1, 1, NUM_COLS).setValues([row]);
+    var saved = _rowToIssue({ rowNumber: newRow, values: row });
+
+    /* ★ NEW ISSUE → ADMIN notification (every new issue, without exception) ★ */
+    var adminWarn = '';
+    if (!user.isAdmin) {
+      if (_adminEmails().length) {
+        _notifyAdmin('🆕 নতুন Issue এসেছে — ' + saved.orderId + ' (তুলেছেন: ' + user.name + ')', saved,
+          user.name + ' একটি নতুন Issue তুলেছেন। অনুগ্রহ করে অ্যাপে দেখে প্রয়োজনীয় ব্যবস্থা নিন।');
+      } else {
+        adminWarn = ' সতর্কতা: Admin email এখনো সেট করা হয়নি (Code.gs-এ ADMIN_EMAILS / AgentMap-এ Admin row নেই), তাই Admin-এর কাছে notification মেইল যায়নি।';
+      }
+    }
+    if (NOTIFY_CALL_STATUSES.indexOf(saved.callStatus) !== -1) _notifyAgentCallNotPicked(saved);
+
+    _logActivity(user, saved, 'Created', 'নতুন Issue তোলা হয়েছে');
+
+    return { ok: true, rowNumber: newRow, message: 'Issue সফলভাবে তোলা হয়েছে। Row ' + newRow + adminWarn +
+      (mediaWarnings.length ? ' ⚠️ ' + mediaWarnings.join(' ') : '') };
+  } finally { lock.releaseLock(); }
+}
+
+/* ============================ API: update ============================ */
+
+function apiUpdateIssue(p, mediaList) {
+  var user = _requireUser();
+  if (!p.rowNumber) return { ok: false, message: 'Row number missing.' };
+  var err = _validate(p);
+  if (err) return { ok: false, message: err };
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var data = _readAll();
+    var target = null;
+    data.rows.forEach(function (r) { if (r.rowNumber === Number(p.rowNumber)) target = r; });
+    if (!target) return { ok: false, message: 'Issue পাওয়া যায়নি (Row ' + p.rowNumber + ')।' };
+    var old = _rowToIssue(target);
+
+    /* ★ STATUS GUARD — only Admin may change Issue Status ★ */
+    var requestedStatus = String(p.issueStatus || old.issueStatus).trim();
+    if (requestedStatus !== old.issueStatus && !user.isAdmin) {
+      return { ok: false, statusBlocked: true,
+        message: 'Issue Status শুধুমাত্র Admin পরিবর্তন করতে পারবেন। আপনার বাকি পরিবর্তনও সংরক্ষণ করা হয়নি — Status আগেরটাই (' + (old.issueStatus || 'Pending') + ') রেখে আবার Save করুন।' };
+    }
+
+    var dup = _findDuplicate(data.rows, p.orderId, Number(p.rowNumber));
+    if (dup) {
+      return { ok: false, duplicate: true,
+        message: 'এই Order ID/Name অন্য একটি Issue-তে আছে (Row ' + dup.rowNumber + ')।' };
+    }
+
+    var mediaWarningsU = [];
+    var newMedia = _uploadMediaSafe(mediaList, p.orderId, mediaWarningsU);
+    var mediaAll = old.media ? old.media.split('\n').filter(String) : [];
+    mediaAll = mediaAll.concat(newMedia);
+
+    var now = _nowLabel();
+    var row = target.values.slice();
+    row[COL.date] = String(p.date).trim();
+    row[COL.orderId] = String(p.orderId).trim();
+    row[COL.contact] = String(p.contact).trim();
+    row[COL.issueType] = String(p.issueType).trim();
+    row[COL.purchase] = String(p.purchase).trim();
+    row[COL.bookName] = String(p.bookName).trim();
+    row[COL.comments] = String(p.comments || '').trim();
+    row[COL.source] = String(p.source).trim();
+    row[COL.action] = String(p.action).trim();
+    // Agent (J) stays as the original creator's name — ownership/report integrity.
+    row[COL.validity] = String(p.validity).trim();
+    row[COL.callStatus] = String(p.callStatus || '').trim();
+    row[COL.issueStatus] = requestedStatus;
+    row[COL.remark] = String(p.remark || '').trim();
+    row[COL.month] = _monthLabel(p.date);
+    row[COL.media] = mediaAll.join('\n');
+    row[COL.lastUpdatedAt] = now;
+    row[COL.lastUpdatedBy] = user.name;
+    row[COL.lastUpdatedByEmail] = user.email;
+    if (!String(row[COL.createdBy] || '').trim()) { // legacy row: first editor becomes creator record
+      row[COL.createdBy] = old.agent || user.name;
+      row[COL.createdByEmail] = _emailForAgentName(old.agent) || user.email;
+    }
+    if (requestedStatus === 'Solved' && old.issueStatus !== 'Solved') {
+      row[COL.solvedBy] = user.name;
+      row[COL.solvedAt] = now;
+    }
+    data.sheet.getRange(Number(p.rowNumber), 1, 1, NUM_COLS).setValues([row]);
+    var saved = _rowToIssue({ rowNumber: Number(p.rowNumber), values: row });
+
+    /* ---- change summary for notifications ---- */
+    var labels = { date: 'Date', orderId: 'Order ID', contact: 'Contact', issueType: 'Issue Type',
+      purchase: 'Purchase', bookName: 'Book', comments: 'Comments', source: 'Source', action: 'Action',
+      validity: 'Validity', callStatus: 'Call Status', issueStatus: 'Issue Status', remark: 'Remark' };
+    var changes = [];
+    Object.keys(labels).forEach(function (k) {
+      if (String(old[k] || '') !== String(saved[k] || '')) {
+        changes.push(labels[k] + ': "' + (old[k] || '-') + '" → "' + (saved[k] || '-') + '"');
+      }
+    });
+    if (newMedia.length) changes.push('Media: ' + newMedia.length + 'টা নতুন ফাইল যোগ হয়েছে');
+
+    /* ---- notification rules ---- */
+    var callBecameNotPicked = NOTIFY_CALL_STATUSES.indexOf(saved.callStatus) !== -1 &&
+      NOTIFY_CALL_STATUSES.indexOf(old.callStatus) === -1;
+    if (callBecameNotPicked) _notifyAgentCallNotPicked(saved);
+
+    if (user.isAdmin) {
+      if (requestedStatus !== old.issueStatus) _notifyAgentStatusChange(saved, old.issueStatus, requestedStatus, user.name);
+    } else if (changes.length) {
+      _notifyAdmin('✏️ Issue আপডেট করেছেন ' + user.name + ' — ' + saved.orderId, saved,
+        'পরিবর্তনসমূহ:\n' + changes.join('\n'));
+    }
+
+    var actAction = (requestedStatus === 'Solved' && old.issueStatus !== 'Solved') ? 'Solved'
+      : (requestedStatus !== old.issueStatus ? 'Status Change' : 'Updated');
+    _logActivity(user, saved, actAction, changes.join('; ') || actAction);
+
+    return { ok: true, message: 'আপডেট সংরক্ষণ হয়েছে। Last Updated: ' + now + ' (' + user.name + ')' +
+      (mediaWarningsU.length ? ' ⚠️ ' + mediaWarningsU.join(' ') : '') };
+  } finally { lock.releaseLock(); }
+}
+
+/* ============================ API: admin quick status ============================ */
+
+function apiSetStatus(rowNumber, status) {
+  var user = _requireUser();
+  if (!user.isAdmin) return { ok: false, message: 'Issue Status শুধুমাত্র Admin পরিবর্তন করতে পারবেন।' };
+  if (OPTIONS.issueStatus.indexOf(status) === -1) return { ok: false, message: 'Invalid status.' };
+  return apiUpdateStatusOnly_(user, Number(rowNumber), status);
+}
+
+function apiUpdateStatusOnly_(user, rowNumber, status) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var data = _readAll();
+    var target = null;
+    data.rows.forEach(function (r) { if (r.rowNumber === rowNumber) target = r; });
+    if (!target) return { ok: false, message: 'Issue পাওয়া যায়নি।' };
+    var old = _rowToIssue(target);
+    var now = _nowLabel();
+    var sh = data.sheet;
+    sh.getRange(rowNumber, COL.issueStatus + 1).setValue(status);
+    sh.getRange(rowNumber, COL.lastUpdatedAt + 1).setValue(now);
+    sh.getRange(rowNumber, COL.lastUpdatedBy + 1).setValue(user.name);
+    sh.getRange(rowNumber, COL.lastUpdatedByEmail + 1).setValue(user.email);
+    if (status === 'Solved' && old.issueStatus !== 'Solved') {
+      sh.getRange(rowNumber, COL.solvedBy + 1).setValue(user.name);
+      sh.getRange(rowNumber, COL.solvedAt + 1).setValue(now);
+    }
+    var row = target.values.slice();
+    row[COL.issueStatus] = status; row[COL.lastUpdatedAt] = now;
+    row[COL.lastUpdatedBy] = user.name; row[COL.lastUpdatedByEmail] = user.email;
+    if (status === 'Solved' && old.issueStatus !== 'Solved') { row[COL.solvedBy] = user.name; row[COL.solvedAt] = now; }
+    var saved = _rowToIssue({ rowNumber: rowNumber, values: row });
+    if (status !== old.issueStatus) _notifyAgentStatusChange(saved, old.issueStatus, status, user.name);
+    return { ok: true, message: 'Status: ' + status };
+  } finally { lock.releaseLock(); }
+}

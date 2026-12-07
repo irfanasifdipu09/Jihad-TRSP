@@ -1,0 +1,6 @@
+{
+  "name": "TRSP Issue Tracker",
+  "description": "Packaging & Book Issue Tracker with Bengali & English support, Neon Postgres storage, KPI analytics, and Excel import/export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
