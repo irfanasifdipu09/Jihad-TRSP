@@ -7,6 +7,13 @@ export interface ParsedSheet {
   rawRows: Array<Record<string, string>>;
 }
 
+export interface LoadedWorkbook {
+  workbook: XLSX.WorkBook;
+  sheetNames: string[];
+  defaultSheetName: string;
+  rowCounts: Record<string, number>;
+}
+
 export type IssueFieldKey =
   | 'date'
   | 'orderId'
@@ -51,17 +58,14 @@ function formatCellValue(val: unknown): string {
   return String(val).trim();
 }
 
-export async function parseSpreadsheetFile(file: File): Promise<ParsedSheet> {
-  const buffer = await file.arrayBuffer();
-  const wb = XLSX.read(buffer, { type: 'array', cellDates: true });
-  const sheetName = wb.SheetNames[0];
-  if (!sheetName) {
-    throw new Error('No sheets found inside this file.');
-  }
+export function extractSheetData(wb: XLSX.WorkBook, sheetName: string): ParsedSheet {
   const ws = wb.Sheets[sheetName];
+  if (!ws) {
+    return { sheetName, headers: [], rawRows: [] };
+  }
   const matrix = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
   if (!matrix.length) {
-    throw new Error('The uploaded spreadsheet is empty.');
+    return { sheetName, headers: [], rawRows: [] };
   }
 
   // Detect header row (handles both row 1 and row 5 like Google Sheet export)
@@ -96,7 +100,7 @@ export async function parseSpreadsheetFile(file: File): Promise<ParsedSheet> {
   });
 
   if (!headers.length) {
-    throw new Error('Could not find column headers in the uploaded spreadsheet.');
+    return { sheetName, headers: [], rawRows: [] };
   }
 
   const rawRows: Array<Record<string, string>> = [];
@@ -115,6 +119,37 @@ export async function parseSpreadsheetFile(file: File): Promise<ParsedSheet> {
   }
 
   return { sheetName, headers, rawRows };
+}
+
+export async function loadWorkbookSheets(file: File): Promise<LoadedWorkbook> {
+  const buffer = await file.arrayBuffer();
+  const wb = XLSX.read(buffer, { type: 'array', cellDates: true });
+  const sheetNames = wb.SheetNames || [];
+  if (!sheetNames.length) {
+    throw new Error('No sheets found inside this file.');
+  }
+
+  const rowCounts: Record<string, number> = {};
+  for (const name of sheetNames) {
+    const ws = wb.Sheets[name];
+    const matrix = ws ? XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' }) : [];
+    rowCounts[name] = matrix.filter((r) => r.some((c) => String(c ?? '').trim() !== '')).length;
+  }
+
+  // Prefer tab whose name includes Issue or Data; otherwise pick tab with the most rows
+  const issueOrDataTabs = sheetNames.filter((name) => /issue|data/i.test(name));
+  let defaultSheetName = sheetNames[0];
+  if (issueOrDataTabs.length > 0) {
+    defaultSheetName = issueOrDataTabs.reduce((best, cur) =>
+      (rowCounts[cur] ?? 0) > (rowCounts[best] ?? 0) ? cur : best
+    );
+  } else {
+    defaultSheetName = sheetNames.reduce((best, cur) =>
+      (rowCounts[cur] ?? 0) > (rowCounts[best] ?? 0) ? cur : best
+    );
+  }
+
+  return { workbook: wb, sheetNames, defaultSheetName, rowCounts };
 }
 
 export function autoDetectMapping(headers: string[]): Record<IssueFieldKey, string> {
